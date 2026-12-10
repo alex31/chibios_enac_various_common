@@ -305,14 +305,6 @@ static inline void invariant_model(float *o, const float *x, const int n, const 
   struct FloatVect3 tmp_vect;
   struct FloatQuat tmp_quat;
 
-  // test accel sensitivity
-  if (fabs(s->as) < 0.1) {
-    // too small, return x_dot = 0 to avoid division by 0
-    float_vect_zero(o, n);
-    // TODO set ins state to error
-    return;
-  }
-
   /* dot_q = 0.5 * q * (x_rates - x_bias) + LE * q + (1 - ||q||^2) * q */
   RATES_DIFF(rates_unbiased, c->rates, s->bias);
   /* qd = 0.5 * q * rates_unbiased = -0.5 * rates_unbiased * q */
@@ -354,11 +346,15 @@ static inline void error_output(struct AhrsFloatInv *_ahrs)
   _ahrs->corr.NE = 0.f;
   _ahrs->corr.OE = 0.f;
 
-  // test accel sensitivity
-  if (fabs(_ahrs->state.as) < 0.1) {
-    // too small, don't do anything to avoid division by 0
+  /* Recover the scale alone. The quaternion and gyro bias remain usable. */
+  if (!isfinite(_ahrs->state.as) || _ahrs->state.as < 0.1f)
+    _ahrs->state.as = 1.f;
+
+  /* A near-zero specific force supplies no reliable gravity direction.
+     Leave the corrections at zero and let the gyro propagate attitude. */
+  const float accel_norm2 = VECT3_NORM2(_ahrs->meas.accel);
+  if (!isfinite(accel_norm2) || accel_norm2 < (0.1f * 9.81f) * (0.1f * 9.81f))
     return;
-  }
 
   struct FloatQuat q_b2n;
   float_quat_invert(&q_b2n, &(_ahrs->state.quat));

@@ -386,7 +386,9 @@ msg_t mpu20600_getItrStatus (Mpu20600Data *imu, uint8_t *itrStatus)
 static msg_t readFifo(Mpu20600Data *imu, Mpu20600_Status *mpuStatus)
 {
   msg_t status = MSG_OK;
-  uint8_t itrStatus;
+  /* The successful I2C transfer writes this byte via DMA. Discard the
+     batch conservatively if no status byte was supplied. */
+  uint8_t itrStatus = MPU20600_INT_FIFO_OFLOW;
   uint16_t fifoCount = 0;
   imu->fifoIndex = imu->fifoLen = 0;
   i2cAcquireBus( imu->i2cd);

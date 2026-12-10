@@ -7,6 +7,7 @@
  **********************************************************************************************/
 
 
+#include <math.h>
 #include "controler_pid.h"
 #include "ch.h"
 #include "hal.h"
@@ -75,18 +76,26 @@ bool pidCompute(ControlerPid* cpid)
   if(!cpid->inAuto) return false;
   const timecnt_t now = timegetnow();
   const timecnt_t timeChange = timediff(cpid->lastTime, now);
-  cpid->sampleTime = timeChange;
-  pidAdjustCoeffs (cpid);
-  /*Compute all the working error variables*/
   const float input = *(cpid->myInput);
-  const float error = *(cpid->mySetpoint) - input;
+  const float setpoint = *(cpid->mySetpoint);
+  if (!isfinite(input) || !isfinite(setpoint)) {
+    /* Hold the previous output and integral. Restart the derivative when
+       measurements resume, without integrating over the missing samples. */
+    cpid->lastTime = now;
+    cpid->lastInput = NAN;
+    return false;
+  }
+  if (timeChange == 0) return false;
+  cpid->sampleTime = timeChange;
+  pidAdjustCoeffs(cpid);
+  const float error = setpoint - input;
   cpid->iTerm += (cpid->ki * error);
   if (cpid->iTerm > cpid->outMax) {
     cpid->iTerm= cpid->outMax;
   } else if (cpid->iTerm < cpid->outMin) {
     cpid->iTerm= cpid->outMin;
   }
-  const float dInput = (input - cpid->lastInput);
+  const float dInput = isfinite(cpid->lastInput) ? input - cpid->lastInput : 0.f;
   
   /*Compute PID Output*/
   float output = (cpid->kp * error) + cpid->iTerm - (cpid->kd * dInput);

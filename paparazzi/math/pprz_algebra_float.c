@@ -570,7 +570,8 @@ void float_eulers_of_quat(struct FloatEulers *e, struct FloatQuat *q)
   const float qyqz = q->qy * q->qz;
   const float dcm00 = 1.0 - 2.*(qy2 +  qz2);
   const float dcm01 =       2.*(qxqy + qiqz);
-  const float dcm02 =       2.*(qxqz - qiqy);
+  float dcm02 =       2.*(qxqz - qiqy);
+  BoundAbs(dcm02, 1.f);  /* rounding at vertical pitch */
   const float dcm12 =       2.*(qyqz + qiqx);
   const float dcm22 = 1.0 - 2.*(qx2 +  qy2);
 
