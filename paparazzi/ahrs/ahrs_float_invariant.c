@@ -42,6 +42,10 @@
 
 #include "paparazzi/generated/airframe.h"
 
+#ifndef USE_MAGNETOMETER
+#define USE_MAGNETOMETER 1
+#endif
+
 #include "paparazzi/math/pprz_algebra_float.h"
 //#include "paparazzi/math/pprz_algebra_int.h"
 #include "paparazzi/math/pprz_rk_float.h"
@@ -114,6 +118,25 @@ static inline void error_output(struct AhrsFloatInv *_ins);
 /* propagation model (called by runge-kutta library) */
 static inline void invariant_model(float *o, const float *x, const int n, const float *u, const int m);
 
+#if USE_MAGNETOMETER
+static bool mag_is_valid(const struct FloatVect3 *mag)
+{
+  return mag && isfinite(mag->x) && isfinite(mag->y) && isfinite(mag->z)
+         && (mag->x != 0.f || mag->y != 0.f || mag->z != 0.f);
+}
+
+static bool mag_has_heading(const struct FloatVect3 *accel, const struct FloatVect3 *mag)
+{
+  if (!mag_is_valid(mag)) {
+    return false;
+  }
+  struct FloatVect3 cross;
+  VECT3_CROSS_PRODUCT(cross, *accel, *mag);
+  return isfinite(cross.x) && isfinite(cross.y) && isfinite(cross.z)
+         && (cross.x != 0.f || cross.y != 0.f || cross.z != 0.f);
+}
+#endif
+
 
 /** Right multiplication by a quaternion.
  * vi * q
@@ -166,11 +189,17 @@ void ahrs_float_invariant_align(struct FloatRates *lp_gyro,
                                 struct FloatVect3 *lp_mag)
 {
   /* Compute an initial orientation from accel and mag directly as quaternion */
-  if (lp_mag) {
+  ahrs_float_invariant_update_accel(lp_accel);
+  ahrs_float_invariant_update_mag(lp_mag);
+#if USE_MAGNETOMETER
+  if (mag_has_heading(lp_accel, lp_mag)) {
     ahrs_float_get_quat_from_accel_mag(&ahrs_float_inv.state.quat, lp_accel, lp_mag);
   } else {
     ahrs_float_get_quat_from_accel(&ahrs_float_inv.state.quat, lp_accel);
   }
+#else
+  ahrs_float_get_quat_from_accel(&ahrs_float_inv.state.quat, lp_accel);
+#endif
   
   /* use average gyro as initial value for bias */
   ahrs_float_inv.state.bias = *lp_gyro;
@@ -242,28 +271,20 @@ void ahrs_float_invariant_update_accel(struct FloatVect3* accel)
   ahrs_float_inv.meas.accel = *accel;
 }
 
-// assume mag is dead when values are not moving anymore
-#define MAG_FROZEN_COUNT 30
-
 void ahrs_float_invariant_update_mag(struct FloatVect3* mag)
 {
-  static uint32_t mag_frozen_count = MAG_FROZEN_COUNT;
-  static int32_t last_mx = 0;
-
-  if (last_mx == mag->x) {
-    mag_frozen_count--;
-    if (mag_frozen_count == 0) {
-      // if mag is dead, better set measurements to zero
-      FLOAT_VECT3_ZERO(ahrs_float_inv.meas.mag);
-      mag_frozen_count = MAG_FROZEN_COUNT;
-    }
-  } else {
-    // new values in body frame
+#if USE_MAGNETOMETER
+  /* Identical readings are valid while stationary. Invalid data explicitly
+   * disables magnetic correction until the next valid measurement. */
+  if (mag_is_valid(mag)) {
     VECT3_COPY(ahrs_float_inv.meas.mag, *mag);
-    // reset counter
-    mag_frozen_count = MAG_FROZEN_COUNT;
+  } else {
+    FLOAT_VECT3_ZERO(ahrs_float_inv.meas.mag);
   }
-  last_mx = mag->x;
+#else
+  (void)mag;
+  FLOAT_VECT3_ZERO(ahrs_float_inv.meas.mag);
+#endif
 }
 
 /** Compute dynamic mode
@@ -325,7 +346,13 @@ static inline void invariant_model(float *o, const float *x, const int n, const 
 static inline void error_output(struct AhrsFloatInv *_ahrs)
 {
 
-  struct FloatVect3 YAt, C, YC, YCt, Ec, Ea;
+  struct FloatVect3 YAt, Ea;
+
+  /* Never retain corrections from a previous magnetic measurement. */
+  FLOAT_VECT3_ZERO(_ahrs->corr.LE);
+  FLOAT_VECT3_ZERO(_ahrs->corr.ME);
+  _ahrs->corr.NE = 0.f;
+  _ahrs->corr.OE = 0.f;
 
   // test accel sensitivity
   if (fabs(_ahrs->state.as) < 0.1) {
@@ -333,15 +360,8 @@ static inline void error_output(struct AhrsFloatInv *_ahrs)
     return;
   }
 
-  /* C = A X B Cross product */
-  VECT3_CROSS_PRODUCT(C, A, B);
-  /* YC = YA X YB Cross product */
-  VECT3_CROSS_PRODUCT(YC, _ahrs->meas.accel, _ahrs->meas.mag);
-  /* YCt = (1 / cs) * q * YC * q-1 => invariant output on magnetometers */
   struct FloatQuat q_b2n;
   float_quat_invert(&q_b2n, &(_ahrs->state.quat));
-  float_quat_vmult(&YCt, &q_b2n, &YC);
-  VECT3_SMUL(YCt, YCt, 1. / (_ahrs->state.cs));
 
   /* YAt = q * yA * q-1 => invariant output on accelerometers  */
   float_quat_vmult(&YAt, &q_b2n, &(_ahrs->meas.accel));
@@ -349,8 +369,6 @@ static inline void error_output(struct AhrsFloatInv *_ahrs)
 
   /*--------- E = ( ŷ - y ) ----------*/
 
-  /* EC = ( C - YCt ) */
-  VECT3_DIFF(Ec, C, YCt);
   /* EA = ( A - YAt ) */
   VECT3_DIFF(Ea, A, YAt);
 
@@ -359,18 +377,37 @@ static inline void error_output(struct AhrsFloatInv *_ahrs)
   /**** LaEa + LcEc *****/
   _ahrs->corr.LE.x = (-_ahrs->gains.lx * Ea.y) / (2.f * A.z);
   _ahrs->corr.LE.y = (_ahrs->gains.ly * Ea.x) / (2.f * A.z);
-  _ahrs->corr.LE.z = (-_ahrs->gains.lz * Ec.x) / (B.x * 2.f * A.z);
 
   /***** MaEa + McEc ********/
   _ahrs->corr.ME.x = (_ahrs->gains.mx * Ea.y) / (2.f * A.z);
   _ahrs->corr.ME.y = (-_ahrs->gains.my * Ea.x)/(2.f * A.z);
-  _ahrs->corr.ME.z = (_ahrs->gains.mz * Ec.x) / (B.x * 2.f * A.z);
 
   /****** NaEa + NcEc ********/
   _ahrs->corr.NE = (-_ahrs->gains.n * Ea.z) / A.z;
 
+#if USE_MAGNETOMETER
+  /* Gravity alone provides no heading reference. Do not fabricate one from
+   * a missing field, or from a field parallel to gravity. */
+  if (!mag_has_heading(&_ahrs->meas.accel, &_ahrs->meas.mag)
+      || !isfinite(B.x) || fabsf(B.x) < FLT_EPSILON) {
+    return;
+  }
+  if (!isfinite(_ahrs->state.cs) || _ahrs->state.cs < 0.1f) {
+    _ahrs->state.cs = 1.f;
+  }
+
+  struct FloatVect3 C, YC, YCt, Ec;
+  VECT3_CROSS_PRODUCT(C, A, B);
+  VECT3_CROSS_PRODUCT(YC, _ahrs->meas.accel, _ahrs->meas.mag);
+  float_quat_vmult(&YCt, &q_b2n, &YC);
+  VECT3_SMUL(YCt, YCt, 1.f / _ahrs->state.cs);
+  VECT3_DIFF(Ec, C, YCt);
+
+  _ahrs->corr.LE.z = (-_ahrs->gains.lz * Ec.x) / (B.x * 2.f * A.z);
+  _ahrs->corr.ME.z = (_ahrs->gains.mz * Ec.x) / (B.x * 2.f * A.z);
   /****** OaEa + OcEc ********/
   _ahrs->corr.OE = (-_ahrs->gains.o * Ec.y) / (B.x * A.z);
+#endif
 }
 
 

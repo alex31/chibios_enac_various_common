@@ -115,6 +115,24 @@ struct AhrsIntCmplQuat ahrs_icq;
 static inline void UNUSED ahrs_icq_update_mag_full(struct Int32Vect3 *mag, float dt);
 static inline void ahrs_icq_update_mag_2d(struct Int32Vect3 *mag, float dt);
 
+#if USE_MAGNETOMETER
+static bool_t mag_is_valid(const struct Int32Vect3 *mag)
+{
+  return mag && (mag->x != 0 || mag->y != 0 || mag->z != 0);
+}
+
+static bool_t mag_has_heading(const struct Int32Vect3 *accel, const struct Int32Vect3 *mag)
+{
+  if (!mag_is_valid(mag)) {
+    return FALSE;
+  }
+  /* Widen products before multiplying to avoid fixed-point overflow. */
+  return (int64_t)accel->y * mag->z != (int64_t)accel->z * mag->y
+         || (int64_t)accel->z * mag->x != (int64_t)accel->x * mag->z
+         || (int64_t)accel->x * mag->y != (int64_t)accel->y * mag->x;
+}
+#endif
+
 void ahrs_icq_init(void)
 {
 
@@ -164,16 +182,19 @@ bool_t ahrs_icq_align(struct Int32Rates *lp_gyro, struct Int32Vect3 *lp_accel,
 
 #if USE_MAGNETOMETER
   /* Compute an initial orientation from accel and mag directly as quaternion */
-  ahrs_int_get_quat_from_accel_mag(&ahrs_icq.ltp_to_imu_quat,
-                                   lp_accel, lp_mag);
-  ahrs_icq.heading_aligned = TRUE;
-#else
-  /* Compute an initial orientation from accel and just set heading to zero */
-  ahrs_int_get_quat_from_accel(&ahrs_icq.ltp_to_imu_quat, lp_accel);
-  ahrs_icq.heading_aligned = FALSE;
+  if (mag_has_heading(lp_accel, lp_mag)) {
+    ahrs_int_get_quat_from_accel_mag(&ahrs_icq.ltp_to_imu_quat,
+                                     lp_accel, lp_mag);
+    ahrs_icq.heading_aligned = TRUE;
+  } else
+#endif
+  {
+    /* No usable magnetic reference: initialize inclination only. */
+    ahrs_int_get_quat_from_accel(&ahrs_icq.ltp_to_imu_quat, lp_accel);
+    ahrs_icq.heading_aligned = FALSE;
+  }
   // supress unused arg warning
   (void) lp_mag;
-#endif
 
   /* Use low passed gyro value as initial bias */
   RATES_COPY(ahrs_icq.gyro_bias, *lp_gyro);
@@ -216,7 +237,9 @@ void ahrs_icq_propagate(struct Int32Rates *gyro, float dt)
 
   // increase accel and mag propagation counters
   ahrs_icq.accel_cnt++;
+#if USE_MAGNETOMETER
   ahrs_icq.mag_cnt++;
+#endif
 }
 
 
@@ -378,6 +401,11 @@ void ahrs_icq_update_accel(struct Int32Vect3 *accel, float dt)
 
 void ahrs_icq_update_mag(struct Int32Vect3 *mag, float dt)
 {
+#if USE_MAGNETOMETER
+  if (!mag_is_valid(mag)) {
+    ahrs_icq.mag_cnt = 0;
+    return;
+  }
   // check if we had at least one propagation since last update
   if (ahrs_icq.mag_cnt == 0) {
     return;
@@ -386,6 +414,10 @@ void ahrs_icq_update_mag(struct Int32Vect3 *mag, float dt)
   ahrs_icq_update_mag_full(mag, dt);
 #else
   ahrs_icq_update_mag_2d(mag, dt);
+#endif
+#else
+  (void)mag;
+  (void)dt;
 #endif
   // reset mag propagation counter
   ahrs_icq.mag_cnt = 0;
@@ -457,6 +489,9 @@ static inline void ahrs_icq_update_mag_2d(struct Int32Vect3 *mag, float dt)
 {
 
   struct Int32Vect2 expected_ltp = {ahrs_icq.mag_h.x, ahrs_icq.mag_h.y};
+  if (expected_ltp.x == 0 && expected_ltp.y == 0) {
+    return;
+  }
   /* normalize expected ltp in 2D (x,y) */
   int32_vect2_normalize(&expected_ltp, INT32_MAG_FRAC);
 
@@ -468,6 +503,9 @@ static inline void ahrs_icq_update_mag_2d(struct Int32Vect3 *mag, float dt)
 
   /* normalize measured ltp in 2D (x,y) */
   struct Int32Vect2 measured_ltp_2d = {measured_ltp.x, measured_ltp.y};
+  if (measured_ltp_2d.x == 0 && measured_ltp_2d.y == 0) {
+    return;
+  }
   int32_vect2_normalize(&measured_ltp_2d, INT32_MAG_FRAC);
 
   /* residual_ltp FRAC: 2 * MAG_FRAC - 5 = 17 */
