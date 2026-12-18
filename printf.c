@@ -494,11 +494,12 @@ int chsnprintf(char *buffer, size_t size, const char *fmt, ...)
   
   va_start(ap, fmt);
 #if CHPRINTF_USE_STDLIB
-  return _vsnprintf_r(&reent, buffer, size, fmt, ap);
+  const int ret = _vsnprintf_r(&reent, buffer, size, fmt, ap);
 #else
-  return _chvsnprintf(buffer, NULL, size, fmt, ap);
+  const int ret = _chvsnprintf(buffer, NULL, size, fmt, ap);
 #endif
   va_end(ap);
+  return ret;
 }
 
 int directchprintf(BaseSequentialStream *chp, const char *fmt, ...) 
@@ -510,12 +511,14 @@ int directchprintf(BaseSequentialStream *chp, const char *fmt, ...)
   uint8_t buffer[CHPRINTF_BUFFER_SIZE];
   const uint32_t len = _vsnprintf_r(&reent, (char *) buffer, CHPRINTF_BUFFER_SIZE, fmt, ap);
   streamWrite(chp, buffer, len);
+  va_end(ap);
   return len;
 #else
-  return _chvsnprintf(NULL, chp, 0, fmt, ap);
+  const int ret = _chvsnprintf(NULL, chp, 0, fmt, ap);
+  va_end(ap);
+  return ret;
 #endif
 
-  va_end(ap);
 }
 
 void chprintf(BaseSequentialStream *lchp, const char *fmt, ...) 
